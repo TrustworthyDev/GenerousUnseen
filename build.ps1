@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Build GenerousUnseen.exe from GenerousUnseen.spec with PyInstaller.
+    Build GenerousMonitor.exe from GenerousMonitor.spec with PyInstaller.
 
 .DESCRIPTION
     Resolves a Python launcher, ensures PyInstaller (and the icon) are present,
     then runs PyInstaller on the one-file, windowed, UAC-admin spec. The result
-    is dist\GenerousUnseen.exe.
+    is dist\GenerousMonitor.exe.
 
 .PARAMETER Clean
     Remove build\ and dist\ before building.
@@ -27,8 +27,8 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
-$Spec = "GenerousUnseen.spec"
-$ExePath = Join-Path $PSScriptRoot "dist\GenerousUnseen.exe"
+$Spec = "GenerousMonitor.spec"
+$ExePath = Join-Path $PSScriptRoot "dist\GenerousMonitor.exe"
 
 # --- resolve a Python launcher (prefer the py launcher, then python) ---------
 $Py = $null
@@ -90,7 +90,7 @@ if (-not (Test-Path $ExePath)) {
 $sizeMB = [math]::Round((Get-Item $ExePath).Length / 1MB, 1)
 Write-Host ""
 Write-Host "Build OK -> $ExePath ($sizeMB MB)" -ForegroundColor Green
-Write-Host "Note: warnings in build\GenerousUnseen\warn-GenerousUnseen.txt are normal PyInstaller noise." -ForegroundColor DarkGray
+Write-Host "Note: warnings in build\GenerousMonitor\warn-GenerousMonitor.txt are normal PyInstaller noise." -ForegroundColor DarkGray
 
 # --- optional run (elevates via UAC, per the spec's admin manifest) ----------
 if ($Run) {

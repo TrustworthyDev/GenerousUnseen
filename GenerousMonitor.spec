@@ -1,15 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
-
-# Paths are resolved relative to this .spec's own location (SPECPATH, injected
-# by PyInstaller) so the build works from any checkout directory.
+#
+# Paths are resolved relative to THIS spec file so the build works from wherever
+# the repository is checked out (it used to hardcode e:\Test\Testing, which broke
+# the build on any other machine / folder). SPECPATH is provided by PyInstaller;
+# fall back to the current working directory if it isn't defined.
 import os
-BASE = SPECPATH
+
+try:
+    HERE = os.path.abspath(SPECPATH)
+except NameError:
+    HERE = os.path.abspath(os.getcwd())
+
+SCRIPT = os.path.join(HERE, 'capture_gui.py')
+ICON = os.path.join(HERE, 'icon.ico')
+
 
 a = Analysis(
-    [os.path.join(BASE, 'capture_gui.py')],
-    pathex=[],
+    [SCRIPT],
+    pathex=[HERE],
     binaries=[],
-    datas=[(os.path.join(BASE, 'icon.ico'), '.')],
+    datas=[(ICON, '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -26,7 +36,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='GenerousUnseen',
+    name='GenerousMonitor',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -40,5 +50,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     uac_admin=True,
-    icon=[os.path.join(BASE, 'icon.ico')],
+    icon=[ICON],
 )
