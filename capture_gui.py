@@ -35,7 +35,7 @@ import win_icons
 # Bump on each meaningful build so you can confirm which build is running
 # (shown in the title bar). This build removes the black WDA_MONITOR fallback.
 APP_VERSION = "2026.07.06.2"
-APP_NAME = "GenerousUnseen"
+APP_NAME = "GenerousMonitor"
 
 # --- theme palettes ------------------------------------------------------
 THEMES = {
@@ -96,7 +96,7 @@ HOTKEY_LABELS = {
 
 # Class name of the hidden message window; also used by the single-instance
 # check to find an already-running instance and ask it to show itself.
-HIDDEN_WND_CLASS = "GenerousUnseenMsgWnd"
+HIDDEN_WND_CLASS = "GenerousMonitorMsgWnd"
 
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype = wintypes.BOOL
@@ -407,6 +407,7 @@ class App:
     ROW_H = 46        # row height in pixels
     REFRESH_MS = 2000  # auto-refresh interval for the live window list
     REASSERT_MS = 2000  # re-assert cadence; runs on its own timer, even in background
+    TASKBAR_MS = 2000  # re-assert taskbar hiding on its own timer (works in background)
 
     def __init__(self, root):
         self.root = root
@@ -444,12 +445,25 @@ class App:
         # HWNDs the user has Activated this session — the set the re-assert loop
         # keeps excluded. Per-window (not per-process), so activating one window
         # never pulls in sibling windows of the same app.
-        self._activated = {}   # hwnd -> owning PID captured at activation time.
-        # Mapping (not a bare set) so the re-assert loop can detect HWND reuse:
-        # Windows recycles handle values, so closing an Activated app and opening
-        # a new one often hands the same HWND to an unrelated window. Re-applying
-        # exclusion to that reused handle would exclude a window the user never
-        # activated (and render it black on MPO GPUs).
+        self._activated = set()
+        # HWNDs whose taskbar button the user has hidden this session (window
+        # stays visible on the desktop). Independent of capture exclusion; a
+        # separate timer re-asserts it, and quitting restores every one.
+        self._taskbar_hidden = set()
+        # hwnd -> (proc_lower, title): last-known identity of each window, used to
+        # persist the Activated / taskbar-hidden selections and re-match them to
+        # live windows on the next launch (HWNDs themselves aren't stable across
+        # restarts, so we remember a window by its process + title instead).
+        self._win_identity = {}
+        # PINNED windows are kept Activated for good. A live pin is tracked by its
+        # HWND (self._pinned) — per-window, so it never pulls in sibling windows of
+        # the same app, and it survives a retitle or minimize because the HWND is
+        # stable. Identity (proc_lower, title) is only a best-effort key used to
+        # re-find a pin AFTER its window has closed: a closed pin's identity waits
+        # in self._pending_pins until a matching window reappears (this session or
+        # the next launch), then it's adopted back into self._pinned by HWND.
+        self._pinned = set()
+        self._pending_pins = self._pins_from_config(self._config.get("pinned", []))
         self.style = ttk.Style()
 
         self._build_ui()
@@ -464,9 +478,16 @@ class App:
         # Re-assert exclusion on its own timer — NOT gated on the window being
         # visible, so protection keeps working while running in the background.
         self.root.after(400, self._reassert_tick)
+        # Keep hidden taskbar buttons hidden (an app re-showing a window, or a
+        # boss-key restore, re-adds the button) — own timer, works in background.
+        self.root.after(500, self._taskbar_tick)
         # Apply the default "hide this app" state once the window frame exists
         # (silent so it doesn't overwrite the admin/hotkey status messages).
         self.root.after(200, lambda: self._apply_self_hide(announce=False))
+        # Re-apply the selections (Activated + taskbar-hidden) from last session,
+        # matched to current windows by process + title. Deferred so the window
+        # list and our own HWND are ready first.
+        self.root.after(700, self._restore_persisted)
         # Re-assert the dark title bar once the window is actually mapped.
         self.root.after(120, lambda: self._set_titlebar_dark(self._resolve_mode() == "dark"))
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -497,11 +518,7 @@ class App:
         e.pack(side="left", padx=(0, 6), pady=4)
 
         # ---- fixed "this app itself" row (always visible) ----
-        # Default OFF: self-exclusion makes this window invisible to capture, but
-        # on GPUs with Multiplane Overlay (and in many capture tools) an excluded
-        # window paints as a solid BLACK rectangle. Starting excluded therefore
-        # showed the app as a black box. Opt in via the toggle / Ctrl+Alt+A only.
-        self.hide_self_var = tk.BooleanVar(value=False)
+        self.hide_self_var = tk.BooleanVar(value=True)
         selfrow = tk.Frame(self.root, bg=p["surface"])
         selfrow.pack(fill="x", padx=14)
         self.self_row = selfrow
@@ -521,9 +538,21 @@ class App:
                                         knob=p["knob"], bg=p["surface"])
         self.self_switch.pack(side="right", padx=(10, 12))
 
+        # ---- tabs: Windows | Pinned ----
+        self._active_tab = "windows"   # "windows" | "pinned"
+        self._tab_buttons = {}
+        self._tabbar = tk.Frame(self.root, bg=p["bg"])
+        self._tabbar.pack(fill="x", padx=14, pady=(6, 0))
+        for key, label in (("windows", "Windows"), ("pinned", "Pinned")):
+            b = tk.Label(self._tabbar, text=label, bg=p["bg"], fg=p["muted"],
+                         font=("Segoe UI Semibold", 9), padx=16, pady=5, cursor="hand2")
+            b.pack(side="left")
+            b.bind("<Button-1>", lambda _e, k=key: self._set_tab(k))
+            self._tab_buttons[key] = b
+
         # ---- scrollable list of windows ----
         self._mid = tk.Frame(self.root, bg=p["surface"])
-        self._mid.pack(fill="both", expand=True, padx=14, pady=(2, 0))
+        self._mid.pack(fill="both", expand=True, padx=14, pady=(0, 0))
         self.canvas = tk.Canvas(self._mid, highlightthickness=0, bg=p["surface"])
         vsb = ttk.Scrollbar(self._mid, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=vsb.set)
@@ -652,6 +681,9 @@ class App:
         # recolor the custom (non-ttk) widgets
         for wdg in (self._mid, self.canvas, self.list_frame, self.self_row, self._selftext):
             wdg.configure(bg=p["surface"])
+        if getattr(self, "_tabbar", None):
+            self._tabbar.configure(bg=p["bg"])
+            self._style_tabs(p)
         self._selficon.configure(bg=p["surface"], fg=p["fg"])
         self.self_title.configure(bg=p["surface"], fg=p["fg"])
         self.self_sub.configure(bg=p["surface"], fg=p["muted"])
@@ -685,12 +717,57 @@ class App:
         except Exception:
             return {}
 
+    @staticmethod
+    def _ident_of(w):
+        """Identity tuple (proc_lower, title) of a window dict — the key used to
+        match a window across restarts and reopens, since HWNDs aren't stable."""
+        return ((w.get("proc") or "").lower(), w.get("title") or "")
+
+    def _identities(self, hwnds):
+        """Turn a set of HWNDs into a de-duplicated list of {proc, title} identity
+        dicts (for persisting a selection across restarts)."""
+        out, seen = [], set()
+        for h in hwnds:
+            ident = self._win_identity.get(h)
+            if ident and ident not in seen:
+                seen.add(ident)
+                out.append({"proc": ident[0], "title": ident[1]})
+        return out
+
+    @staticmethod
+    def _pins_from_config(saved):
+        """Parse the persisted 'pinned' list back into a set of (proc, title)
+        identity tuples (tolerating a malformed or missing entry)."""
+        out = set()
+        for d in saved or []:
+            try:
+                out.add((d.get("proc", ""), d.get("title", "")))
+            except Exception:
+                pass
+        return out
+
+    def _pins_to_list(self):
+        """Serialize pinned windows to identity dicts for config.json — the live
+        pins (by their last-known identity) plus the pending ones still waiting for
+        a window to reappear. A live pin and a pending one serialize identically,
+        so a window closing/reopening never changes the persisted form."""
+        out = self._identities(self._pinned)
+        seen = {(d["proc"], d["title"]) for d in out}
+        for (pr, ti) in self._pending_pins:
+            if (pr, ti) not in seen:
+                seen.add((pr, ti))
+                out.append({"proc": pr, "title": ti})
+        return out
+
     def _save_config(self):
         try:
             path = self._config_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"theme": self.theme_mode}, f)
+                json.dump({"theme": self.theme_mode,
+                           "activated": self._identities(self._activated),
+                           "taskbar_hidden": self._identities(self._taskbar_hidden),
+                           "pinned": self._pins_to_list()}, f)
         except Exception:
             pass
 
@@ -710,6 +787,28 @@ class App:
         for w in rows:
             aff = core.get_affinity(w["hwnd"])
             w["checked"] = aff in (core.WDA_EXCLUDEFROMCAPTURE, core.WDA_MONITOR)
+            # Remember each window's identity so a persisted selection can be
+            # re-matched after a restart even if the window later leaves the list.
+            self._win_identity[w["hwnd"]] = self._ident_of(w)
+
+        # Reconcile PINNED windows so the UI (pin switches, Activated state) is up
+        # to date. The same reconcile also runs on _reassert_tick's own timer, so
+        # pins keep working while GenerousMonitor is hidden in the background.
+        self._reconcile_pins(rows)
+        self._prune_identity_cache()   # also bound the cache when there are no pins
+
+        # Keep PINNED windows in the list even while their window is CLOSED, so a
+        # pin stays visible (and removable) until it's turned off, and the entry is
+        # right there to re-Activate when the window reopens. After the reconcile
+        # above, _pending_pins holds exactly the pins with no live window; add one
+        # placeholder "offline" row (hwnd=None) for each.
+        if self._pending_pins:
+            live_idents = {self._ident_of(w) for w in rows}
+            for ident in sorted(self._pending_pins):
+                if ident not in live_idents:
+                    proc, title = ident
+                    rows.append({"hwnd": None, "title": title, "proc": proc,
+                                 "path": None, "checked": False})
 
         # Drop a remembered selection once its window is truly gone (closed), so a
         # stale HWND can't drive an action on the wrong window (Windows reuses HWND
@@ -724,7 +823,10 @@ class App:
         # NOTE: re-applying exclusion to remembered processes lives in
         # _reassert_tick (its own timer + worker thread), not here — so it keeps
         # running while the window is hidden and never blocks the UI thread.
-        sig = tuple((w["hwnd"], w["title"], w["proc"], w["checked"]) for w in rows)
+        # Include pinned-section membership so a window moving into/out of the
+        # Pinned group re-renders even if its other fields are unchanged.
+        sig = tuple((w["hwnd"], w["title"], w["proc"], w["checked"],
+                     self._is_pinned_row(w)) for w in rows)
         self.rows = rows
         if force or sig != self._last_sig:
             self._last_sig = sig
@@ -739,45 +841,120 @@ class App:
             pass
         self.root.after(self.REFRESH_MS, self._auto_refresh)
 
+    def _reconcile_pins(self, wins):
+        """Keep PINNED windows Activated — the engine behind a "sticky" pin. Pins
+        are tracked per-window by HWND, so this NEVER pulls in sibling windows of
+        the same app; identity (process + title) is used only to re-find a pin
+        after its own window has truly closed. Safe to call from any timer: it only
+        updates the pin/identity sets and marks intent in self._activated (the
+        actual threaded re-hide is done by _reassert_tick). `wins` is a fresh
+        core.list_windows(). Runs on the Tk thread (both callers do)."""
+        if not self._pinned and not self._pending_pins:
+            return
+        own = self._own_hwnd()
+        # Keep each live window's identity fresh so a pin that later closes can be
+        # remembered by (process, title). Needed on this path too, since in the
+        # background refresh() (the other place identities are recorded) is idle.
+        for w in wins:
+            self._win_identity[w["hwnd"]] = self._ident_of(w)
+        # 1) Move a pin whose window has TRULY closed into _pending_pins. Uses
+        #    IsWindow, not list membership: a still-open window that momentarily
+        #    has a blank title drops out of list_windows() but is NOT closed, so it
+        #    must keep its pin (and not migrate to a same-titled sibling).
+        for h in list(self._pinned):
+            if not core.is_window(h):
+                ident = self._win_identity.get(h)
+                if ident:
+                    self._pending_pins.add(ident)
+                self._pinned.discard(h)
+        # 2) Adopt any live window matching a pending pin (best effort by process +
+        #    title; may match a sibling if several share the identity — the price
+        #    of re-finding a window whose HWND is gone). Once adopted it's tracked
+        #    by HWND, so a later retitle won't drop it.
+        if self._pending_pins:
+            adopted = set()
+            for w in wins:
+                if w["hwnd"] == own:
+                    continue
+                ident = self._ident_of(w)
+                if ident in self._pending_pins:
+                    self._pinned.add(w["hwnd"])
+                    adopted.add(ident)
+            self._pending_pins -= adopted
+        # 3) Keep every live pinned window Activated (re-hidden by _reassert_tick).
+        self._activated |= self._pinned
+        self._prune_identity_cache()
+
+    def _prune_identity_cache(self):
+        """Bound the hwnd -> identity cache so it can't grow without limit over a
+        long background session. Only kicks in once the cache is large, then drops
+        entries whose window no longer exists (a closed window's identity is never
+        needed afterward — a closed pin is parked in _pending_pins by its identity,
+        not its HWND). Cheap because core.is_window is only called past the cap."""
+        if len(self._win_identity) > 400:
+            self._win_identity = {h: v for h, v in self._win_identity.items()
+                                  if core.is_window(h)}
+
     def _reassert_tick(self):
         """Re-apply capture exclusion to each window the user Activated that has
         lost it — the anti-tamper defense against something (e.g. malware) flipping
         a target back to WDA_NONE. Scoped to the exact HWNDs in self._activated, so
         it never pulls in sibling windows of the same process. Runs on its OWN
         timer, NOT gated on the window being visible, so it keeps working while
-        GenerousUnseen is in the background; the blocking injection is offloaded to
+        GenerousMonitor is in the background; the blocking injection is offloaded to
         a worker thread so the UI never stalls. Keeps retrying every tick (no
         give-up cap) and is suspended only during a Ctrl+Alt+L panic."""
         try:
-            if self._activated and not self._panic and not self._reassert_busy:
-                own = self._own_hwnd()
-                pid_by_hwnd = {w["hwnd"]: w["pid"] for w in core.list_windows()}
-                visible = set(pid_by_hwnd)
-                hidden = set(self._hidden_from_view)
-                # Drop Activated windows that have truly closed, AND windows whose
-                # HWND Windows has recycled for a DIFFERENT process (owning PID no
-                # longer matches the one captured at activation) — re-applying to a
-                # reused handle would exclude a brand-new window the user never
-                # activated, which shows as black on MPO GPUs. Keep windows only
-                # hidden from view by the boss key (restored later by _reactivate);
-                # those keep their real HWND while hidden, so no reuse occurs.
-                self._activated = {
-                    h: pid for h, pid in self._activated.items()
-                    if (h in visible and pid_by_hwnd[h] == pid) or h in hidden
-                }
-                targets = [
-                    h for h, pid in self._activated.items()
-                    if h != own and h in visible and pid_by_hwnd[h] == pid
-                    and core.get_affinity(h) not in (
-                        core.WDA_EXCLUDEFROMCAPTURE, core.WDA_MONITOR)
-                ]
-                if targets:
-                    self._reassert_busy = True
-                    threading.Thread(target=self._reassert_worker,
-                                     args=(targets,), daemon=True).start()
+            if not self._panic and (self._activated or self._pinned
+                                    or self._pending_pins):
+                visible_wins = core.list_windows()
+                # Pin maintenance on this background-safe timer, so a pinned window
+                # reopened while GenerousMonitor is hidden still gets re-Activated
+                # (refresh() — the other reconcile caller — is idle in the tray).
+                self._reconcile_pins(visible_wins)
+                if self._activated and not self._reassert_busy:
+                    own = self._own_hwnd()
+                    visible = {w["hwnd"] for w in visible_wins}
+                    # Drop Activated windows that have TRULY closed — tested with
+                    # IsWindow, not list membership, so a window that momentarily
+                    # blanks its title (dropping out of list_windows()) keeps its
+                    # protection instead of being silently forgotten. Boss-key
+                    # hidden windows still exist, so they're kept too.
+                    self._activated = {h for h in self._activated
+                                       if core.is_window(h)
+                                       or h in self._hidden_from_view}
+                    targets = [
+                        h for h in self._activated
+                        if h != own and h in visible
+                        and core.get_affinity(h) not in (
+                            core.WDA_EXCLUDEFROMCAPTURE, core.WDA_MONITOR)
+                    ]
+                    if targets:
+                        self._reassert_busy = True
+                        threading.Thread(target=self._reassert_worker,
+                                         args=(targets,), daemon=True).start()
         except Exception:
             pass
         self.root.after(self.REASSERT_MS, self._reassert_tick)
+
+    def _taskbar_tick(self):
+        """Re-assert taskbar hiding for each window in self._taskbar_hidden — an
+        app re-showing a window, or a boss-key restore (SW_SHOW), re-adds its
+        taskbar button, so DeleteTab is re-applied here. Drops windows that have
+        truly closed (kept across ones only hidden from view by the boss key).
+        Runs on its OWN timer so it works while in the background; the calls are
+        cheap shell COM (no injection) so they stay on the Tk thread. Re-applying
+        to an already-hidden button is a harmless no-op."""
+        try:
+            if self._taskbar_hidden:
+                visible = {w["hwnd"] for w in core.list_windows()}
+                self._taskbar_hidden &= visible | set(self._hidden_from_view)
+                for hwnd in list(self._taskbar_hidden):
+                    if hwnd in visible:
+                        core.set_taskbar_visible(hwnd, False)
+        except Exception:
+            pass
+        self.root.after(self.TASKBAR_MS, self._taskbar_tick)
 
     def _reassert_worker(self, targets):
         """Worker thread: re-hide each target, then marshal the result back onto
@@ -813,29 +990,90 @@ class App:
         text = text or ""
         return text if len(text) <= n else text[:n - 1] + "…"
 
+    def _is_pinned_row(self, w):
+        """True if a row belongs in the Pinned section: an offline placeholder
+        (always a pin), a live window whose HWND is pinned, or one whose identity
+        is a pending pin (just reopened, not yet adopted this tick)."""
+        return (w["hwnd"] is None
+                or w["hwnd"] in self._pinned
+                or self._ident_of(w) in self._pending_pins)
+
+    def _build_section_header(self, text, p):
+        """A small section-divider band in the window list (e.g. 'Pinned')."""
+        hdr = tk.Frame(self.list_frame, bg=p["heading"])
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=text.upper(), bg=p["heading"], fg=p["muted"],
+                 font=("Segoe UI", 8, "bold")).pack(side="left", padx=12, pady=3)
+
+    def _set_tab(self, key):
+        """Switch the active list tab (Windows / Pinned) and re-render."""
+        if key != self._active_tab:
+            self._active_tab = key
+            self._render()
+
+    def _style_tabs(self, p):
+        """Paint the active tab like a selected tab, the other muted."""
+        for key, b in self._tab_buttons.items():
+            active = (key == self._active_tab)
+            b.configure(bg=p["surface"] if active else p["bg"],
+                        fg=p["accent"] if active else p["muted"])
+
     def _render(self):
         p = getattr(self, "_pal", THEMES[self._resolve_mode()])
         yview = self.canvas.yview()[0]  # preserve scroll position across rebuild
         needle = self.filter_var.get().lower().strip()
         for child in self.list_frame.winfo_children():
             child.destroy()
-        self._row_ui = {}    # hwnd -> {"frame", "bg": [widgets], "sw": ToggleSwitch}
-        total = len(self.rows)
+        self._row_ui = {}    # hwnd (or pin identity) -> {"frame", "bg", "sw"...}
+
+        def matches(w):
+            return (not needle) or needle in w["title"].lower() \
+                or needle in (w.get("proc") or "").lower()
+
+        # Partition every known row into pinned (live pins + offline placeholders)
+        # and the rest. Counts are over ALL rows so the tab labels are stable
+        # regardless of the search filter.
+        all_pinned = [w for w in self.rows if self._is_pinned_row(w)]
+        all_other = [w for w in self.rows if not self._is_pinned_row(w)]
+        total = sum(1 for w in self.rows if w["hwnd"] is not None)
+        offline_pins = sum(1 for w in self.rows if w["hwnd"] is None)
         hidden_count = sum(1 for w in self.rows if w.get("checked"))
-        shown = 0
-        for w in self.rows:
-            if needle and needle not in w["title"].lower() \
-                    and needle not in (w.get("proc") or "").lower():
-                continue
-            self._build_row(w, p)
-            shown += 1
+        self._tab_buttons["windows"].configure(text=f"Windows · {len(all_other)}")
+        self._tab_buttons["pinned"].configure(text=f"Pinned · {len(all_pinned)}")
+        self._style_tabs(p)
+
+        if needle:
+            # SEARCH IS GLOBAL: show matches from BOTH tabs (so a window can always
+            # be found and acted on by typing, whichever tab it lives in), grouped
+            # under headers. The matching rows are built normally, so every switch
+            # on them works exactly as it does un-filtered.
+            pin_m = [w for w in all_pinned if matches(w)]
+            oth_m = [w for w in all_other if matches(w)]
+            if pin_m:
+                self._build_section_header(f"Pinned · {len(pin_m)}", p)
+                for w in pin_m:
+                    self._build_row(w, p)
+            if oth_m:
+                self._build_section_header("Windows", p)
+                for w in oth_m:
+                    self._build_row(w, p)
+            shown = len(pin_m) + len(oth_m)
+            empty_msg = "No windows match your search"
+        else:
+            group = all_pinned if self._active_tab == "pinned" else all_other
+            for w in group:
+                self._build_row(w, p)
+            shown = len(group)
+            empty_msg = ("No pinned windows yet — flip a row's Pin switch."
+                         if self._active_tab == "pinned" else "No windows")
+
         if shown == 0:
-            tk.Label(self.list_frame, text="No windows" + (" match your search" if needle else ""),
-                     bg=p["surface"], fg=p["muted"], font=("Segoe UI", 9),
-                     pady=20).pack(fill="x")
+            tk.Label(self.list_frame, text=empty_msg, bg=p["surface"], fg=p["muted"],
+                     font=("Segoe UI", 9), pady=20).pack(fill="x")
         self._highlight_selection()
         self.summary.set(
             f"{hidden_count} hidden · {total} window{'' if total == 1 else 's'}"
+            + (f" · {offline_pins} pinned offline" if offline_pins else "")
             + (f" · {shown} shown" if needle else ""))
         self.canvas.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
@@ -843,6 +1081,9 @@ class App:
 
     def _build_row(self, w, p):
         hwnd = w["hwnd"]
+        if hwnd is None:                       # pinned window that's currently closed
+            self._build_offline_pin_row(w, p)
+            return
         checked = bool(w.get("checked"))
         row = tk.Frame(self.list_frame, bg=p["surface"], height=self.ROW_H)
         row.pack(fill="x")
@@ -854,6 +1095,34 @@ class App:
                           knob=p["knob"], bg=p["surface"],
                           command=lambda h=hwnd: self.root.after(1, lambda: self._apply("toggle", hwnd=h)))
         sw.pack(side="right", padx=(10, 12))
+
+        # Independent per-window control: hide this window's taskbar button while
+        # it stays visible on screen. Smaller switch + caption so it's distinct
+        # from the main capture toggle. Deferred like the capture toggle (the
+        # click rebuilds the list, destroying this very switch).
+        bar_hidden = hwnd in self._taskbar_hidden
+        tsw = ToggleSwitch(row, on=bar_hidden, on_color=p["accent"], off_color=p["off"],
+                           knob=p["knob"], bg=p["surface"], w=38, h=20,
+                           command=lambda h=hwnd: self.root.after(
+                               1, lambda: self._toggle_taskbar(hwnd=h)))
+        tsw.pack(side="right", padx=(0, 10))
+        bar_cap = tk.Label(row, text="Taskbar", bg=p["surface"], fg=p["muted"],
+                           font=("Segoe UI", 8))
+        bar_cap.pack(side="right", padx=(16, 4))
+
+        # Pin: keep this window Activated for good — survives close/reopen and a
+        # restart, re-applied automatically whenever a matching window reappears.
+        # On = this HWND is pinned, or its identity is a pending pin not yet
+        # re-adopted (e.g. just reopened, between refresh ticks).
+        pinned = hwnd in self._pinned or self._ident_of(w) in self._pending_pins
+        psw = ToggleSwitch(row, on=pinned, on_color=p["accent"], off_color=p["off"],
+                           knob=p["knob"], bg=p["surface"], w=38, h=20,
+                           command=lambda h=hwnd: self.root.after(
+                               1, lambda: self._toggle_pin(hwnd=h)))
+        psw.pack(side="right", padx=(0, 10))
+        pin_cap = tk.Label(row, text="Pin", bg=p["surface"], fg=p["muted"],
+                           font=("Segoe UI", 8))
+        pin_cap.pack(side="right", padx=(16, 4))
 
         img = self._get_icon(w.get("path"))
         icon = tk.Label(row, image=img, bg=p["surface"]) if img else \
@@ -871,10 +1140,50 @@ class App:
                        fg=p["muted"], font=("Segoe UI", 8), anchor="w")
         sub.pack(fill="x")
 
-        bgwidgets = [row, txt, title, sub, icon]
+        bgwidgets = [row, txt, title, sub, icon, bar_cap, pin_cap]
         for wdg in bgwidgets:
             wdg.bind("<Button-1>", lambda _e, h=hwnd: self._select_row(h))
-        self._row_ui[hwnd] = {"frame": row, "bg": bgwidgets, "sw": sw}
+        self._row_ui[hwnd] = {"frame": row, "bg": bgwidgets,
+                              "sw": sw, "tsw": tsw, "psw": psw}
+
+    def _build_offline_pin_row(self, w, p):
+        """Row for a PINNED window that is currently CLOSED. It stays in the list
+        (dimmed, marked "offline") so the pin is visible and can be removed; the
+        capture/taskbar switches are omitted because there's no live window to act
+        on. When the window reopens, the reconcile turns this back into a normal
+        live row and re-Activates it. The Pin switch here unpins by identity."""
+        ident = ((w.get("proc") or "").lower(), w.get("title") or "")
+        row = tk.Frame(self.list_frame, bg=p["surface"], height=self.ROW_H)
+        row.pack(fill="x")
+        row.pack_propagate(False)
+
+        psw = ToggleSwitch(row, on=True, on_color=p["accent"], off_color=p["off"],
+                           knob=p["knob"], bg=p["surface"], w=38, h=20,
+                           command=lambda i=ident: self.root.after(
+                               1, lambda: self._toggle_pin(ident=i)))
+        psw.pack(side="right", padx=(0, 10))
+        pin_cap = tk.Label(row, text="Pin", bg=p["surface"], fg=p["muted"],
+                           font=("Segoe UI", 8))
+        pin_cap.pack(side="right", padx=(16, 4))
+        badge = tk.Label(row, text="offline", bg=p["surface"], fg=p["muted"],
+                         font=("Segoe UI", 8, "italic"))
+        badge.pack(side="right", padx=(16, 6))
+
+        icon = tk.Label(row, text="", width=2, bg=p["surface"])
+        icon.pack(side="left", padx=(12, 10))
+        txt = tk.Frame(row, bg=p["surface"])
+        txt.pack(side="left", fill="both", expand=True)
+        title = tk.Label(txt, text=self._clip(w["title"], 68), bg=p["surface"],
+                         fg=p["muted"], font=("Segoe UI", 10), anchor="w")
+        title.pack(fill="x", pady=(6, 0))
+        sub = tk.Label(txt, text=self._clip((w.get("proc") or "")
+                       + "  ·  pinned, waiting to reopen", 60), bg=p["surface"],
+                       fg=p["muted"], font=("Segoe UI", 8), anchor="w")
+        sub.pack(fill="x")
+
+        self._row_ui[ident] = {"frame": row,
+                               "bg": [row, txt, title, sub, icon, badge, pin_cap],
+                               "psw": psw}
 
     def _highlight_selection(self):
         p = self._pal
@@ -885,7 +1194,12 @@ class App:
                     wdg.configure(bg=col)
                 except tk.TclError:
                     pass
-            ui["sw"].set_bg(col)
+            if ui.get("sw"):          # offline (closed-pin) rows have only a Pin switch
+                ui["sw"].set_bg(col)
+            if ui.get("tsw"):
+                ui["tsw"].set_bg(col)
+            if ui.get("psw"):
+                ui["psw"].set_bg(col)
 
     def _select_row(self, hwnd):
         self._sel_hwnd = hwnd
@@ -954,6 +1268,58 @@ class App:
         except OSError as e:
             self.status.set(f"Couldn't change this app's capture state: {e}")
 
+    def _restore_persisted(self, _tries=0):
+        """Re-apply the Activated and taskbar-hidden selections from the previous
+        session, matched to current windows by (process, title). Best effort by
+        design: HWNDs aren't stable across restarts, so a window that isn't open,
+        or whose title changed, is simply skipped; if two live windows share a
+        process+title both are restored. Runs once, shortly after launch."""
+        want_act = self._config.get("activated", [])
+        want_bar = self._config.get("taskbar_hidden", [])
+        if not want_act and not want_bar and not self._pending_pins:
+            return
+        wins = core.list_windows()
+        if not wins and _tries < 10:   # list not ready yet right after launch
+            self.root.after(300, lambda: self._restore_persisted(_tries + 1))
+            return
+        own = self._own_hwnd()
+
+        def matching(saved):
+            keys = {(d.get("proc", ""), d.get("title", "")) for d in saved}
+            return [w for w in wins
+                    if w["hwnd"] != own
+                    and ((w.get("proc") or "").lower(), w["title"]) in keys]
+
+        n_act = n_bar = 0
+        for w in matching(want_act):
+            if w["hwnd"] in self._activated:
+                continue
+            try:
+                core.hide(w["hwnd"])
+                self._activated.add(w["hwnd"])
+                n_act += 1
+            except OSError:
+                pass
+        for w in matching(want_bar):
+            if w["hwnd"] in self._taskbar_hidden:
+                continue
+            if core.set_taskbar_visible(w["hwnd"], False):
+                self._taskbar_hidden.add(w["hwnd"])
+                n_bar += 1
+
+        if n_act or n_bar:
+            parts = []
+            if n_act:
+                parts.append(f"re-Activated {n_act}")
+            if n_bar:
+                parts.append(f"hid {n_bar} from taskbar")
+            self.status.set("Restored from last session: " + ", ".join(parts) + ".")
+        # A refresh also reconciles pinned windows (adopting + re-Activating any
+        # pending pins whose window is now open), so run one whenever anything was
+        # restored or any pin is waiting to be adopted.
+        if n_act or n_bar or self._pending_pins:
+            self.refresh(force=True)
+
     # ---- actions ----
     def _apply(self, action, hwnd=None):
         if hwnd is None:
@@ -984,9 +1350,18 @@ class App:
         except OSError as e:
             self.status.set(f"Failed on \"{title}\": {e} (try running as admin)")
         if activated is True:
-            self._activated[hwnd] = core.get_pid(hwnd)
+            self._activated.add(hwnd)
+            self._save_config()   # remember this selection for next launch
         elif activated is False:
-            self._activated.pop(hwnd, None)
+            self._activated.discard(hwnd)
+            # Turning protection off also unpins this window (and forgets any
+            # pending match for it), otherwise the pin reconcile would immediately
+            # re-Activate it and the toggle would appear stuck on.
+            self._pinned.discard(hwnd)
+            ident = self._win_identity.get(hwnd)
+            if ident:
+                self._pending_pins.discard(ident)
+            self._save_config()
         self.refresh(force=True)
 
     def hide_selected(self):
@@ -997,6 +1372,91 @@ class App:
 
     def toggle_selected(self):
         self._apply("toggle")
+
+    def _toggle_taskbar(self, hwnd=None):
+        """Hide/restore a single window's taskbar button (the window stays on
+        screen). Independent of capture exclusion — tracked in self._taskbar_hidden
+        and kept enforced by _taskbar_tick."""
+        if hwnd is None:
+            hwnd = self._selected_hwnd()
+        if not hwnd:
+            self.status.set("Select a window first.")
+            return
+        title = self._title_for(hwnd)
+        if hwnd in self._taskbar_hidden:
+            if core.set_taskbar_visible(hwnd, True):      # AddTab
+                self._taskbar_hidden.discard(hwnd)
+                self._save_config()
+                self.status.set(f'"{title}"  ->  shown in taskbar')
+            else:
+                self.status.set("Couldn't restore the taskbar button "
+                                "(taskbar unavailable).")
+        else:
+            if core.set_taskbar_visible(hwnd, False):     # DeleteTab
+                self._taskbar_hidden.add(hwnd)
+                self._save_config()
+                self.status.set(f'"{title}"  ->  hidden from taskbar '
+                                "(window still visible)")
+            else:
+                self.status.set("Couldn't hide the taskbar button "
+                                "(taskbar unavailable).")
+        self.refresh(force=True)
+
+    def _toggle_pin(self, hwnd=None, ident=None):
+        """Pin / unpin a window. A pinned window is kept Activated for good: while
+        it is open it's tracked by HWND (so pinning one window never affects other
+        windows of the same app, and a retitle or minimize doesn't drop it), and if
+        it closes it's re-Activated automatically when a matching window reappears
+        — this session or after a restart, matched best-effort by process + title.
+        Pinning a window that isn't Activated yet Activates it too. Independent of
+        the per-window Taskbar switch.
+
+        `ident` is passed from an "offline" row (a pinned window whose window is
+        currently closed): there's no live HWND, so unpin purely by identity."""
+        if ident is not None:
+            self._pending_pins.discard(ident)
+            # Also drop any live HWND still tracked under this identity, so the pin
+            # is fully cleared.
+            self._pinned = {h for h in self._pinned
+                            if self._win_identity.get(h) != ident}
+            self._save_config()
+            self.status.set(f'"{ident[1]}"  ->  unpinned (window was closed)')
+            self.refresh(force=True)
+            return
+        if hwnd is None:
+            hwnd = self._selected_hwnd()
+        if not hwnd:
+            self.status.set("Select a window first.")
+            return
+        title = self._title_for(hwnd)
+        ident = self._win_identity.get(hwnd) or next(
+            (self._ident_of(w) for w in self.rows if w["hwnd"] == hwnd), None)
+        is_pinned = hwnd in self._pinned or (ident and ident in self._pending_pins)
+        if is_pinned:
+            self._pinned.discard(hwnd)
+            if ident:
+                self._pending_pins.discard(ident)
+            self._save_config()
+            self.status.set(f'"{title}"  ->  unpinned (no longer kept Activated)')
+        else:
+            if hwnd not in self._activated:        # pin implies "keep protected"
+                try:
+                    core.hide(hwnd)
+                    self._activated.add(hwnd)
+                except OSError as e:
+                    self.status.set(f'Couldn\'t Activate "{title}" to pin it: {e} '
+                                    "(try running as admin)")
+                    return
+            self._pinned.add(hwnd)
+            if ident:                              # now tracked live by HWND
+                self._pending_pins.discard(ident)
+                # Record the identity so this pin serializes to config even if the
+                # window leaves the list before the next refresh.
+                self._win_identity[hwnd] = ident
+            self._save_config()
+            self.status.set(f'"{title}"  ->  pinned (kept Activated; restored '
+                            "when it reappears)")
+        self.refresh(force=True)
 
     def toggle_self(self):
         """Flip this app's own capture state (keeps the self-row switch in sync)."""
@@ -1120,6 +1580,10 @@ class App:
         for hwnd in self._hidden_from_view:
             core.set_window_hidden(hwnd, False)
         self._hidden_from_view = []
+        # ...and restore any taskbar buttons we hid, so none are left missing.
+        for hwnd in self._taskbar_hidden:
+            core.set_taskbar_visible(hwnd, True)
+        self._taskbar_hidden = set()
         try:
             self.bg.stop()
         except Exception:

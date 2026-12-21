@@ -80,6 +80,9 @@ user32.GetWindowTextW.restype = ctypes.c_int
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+
 # ShowWindow works cross-process (unlike SetWindowDisplayAffinity), so hiding a
 # window from the desktop needs no injection.
 SW_HIDE = 0
@@ -183,16 +186,14 @@ def list_windows():
     return results
 
 
-def get_pid(hwnd):
-    """Return the PID that owns `hwnd`, or 0. Lightweight (no OpenProcess).
-
-    Used to detect HWND reuse: Windows recycles handle values, so a window the
-    user Activated can close and its HWND be handed to an unrelated new window.
-    A PID captured at activation time no longer matching means the handle was
-    reused and must not be re-excluded."""
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return pid.value
+def is_window(hwnd):
+    """True if `hwnd` is still a valid, existing window. Unlike list_windows(),
+    this does NOT require the window to be visible or to have a non-empty title,
+    so it's the reliable test for whether a window has actually been closed."""
+    try:
+        return bool(user32.IsWindow(hwnd))
+    except Exception:
+        return False
 
 
 def get_affinity(hwnd):
@@ -590,6 +591,108 @@ def activate_own(hwnd):
 def deactivate_own(hwnd):
     """Make OUR OWN window capturable again (same-process direct call)."""
     set_affinity(hwnd, WDA_NONE)
+
+
+# --- taskbar button hide/show (ITaskbarList) -----------------------------
+# Removing JUST a window's taskbar button (while it stays fully visible and
+# usable on the desktop) is done with the shell's ITaskbarList::DeleteTab /
+# AddTab. Unlike SetWindowDisplayAffinity, this works on ANY window regardless
+# of the owning process (no injection) and is fully reversible. We talk to the
+# COM object through raw ctypes vtable calls so there's still no third-party
+# dependency (no pywin32 / comtypes).
+
+ole32 = ctypes.WinDLL("ole32")
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+
+ole32.CLSIDFromString.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(_GUID)]
+ole32.CLSIDFromString.restype = ctypes.c_long
+ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+ole32.CoInitializeEx.restype = ctypes.c_long
+ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+    ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+ole32.CoCreateInstance.restype = ctypes.c_long
+
+_CLSID_TaskbarList = "{56FDF344-FD6D-11D0-958A-006097C9A090}"
+_IID_ITaskbarList = "{56FDF342-FD6D-11D0-958A-006097C9A090}"
+_COINIT_APARTMENTTHREADED = 0x2
+_CLSCTX_INPROC_SERVER = 0x1
+# ITaskbarList vtable slots (after IUnknown's 0=QueryInterface/1=AddRef/2=Release)
+_VT_HRINIT = 3
+_VT_ADDTAB = 4
+_VT_DELETETAB = 5
+
+_taskbar = None               # cached ITaskbarList* (c_void_p); created lazily
+_taskbar_failed = False       # don't keep retrying a broken COM init
+
+
+def _parse_guid(s):
+    g = _GUID()
+    if ole32.CLSIDFromString(s, ctypes.byref(g)) != 0:
+        raise OSError(f"CLSIDFromString failed for {s}")
+    return g
+
+
+def _vfn(ptr, index, *argtypes):
+    """Bind the `index`-th method of the COM object `ptr` as an HRESULT-returning
+    callable whose first argument is the interface pointer (`this`)."""
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    fnaddr = ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[index]
+    proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)
+    return proto(fnaddr)
+
+
+def _taskbar_list():
+    """Lazily create (once) the shell ITaskbarList object, or None if COM is
+    unavailable. MUST be used from a single thread (we only call it from the Tk
+    UI thread), since the pointer is apartment-affine."""
+    global _taskbar, _taskbar_failed
+    if _taskbar is not None:
+        return _taskbar
+    if _taskbar_failed:
+        return None
+    try:
+        # S_OK / S_FALSE (already initialized) / RPC_E_CHANGED_MODE are all fine
+        # to proceed past — CoCreateInstance is the real test.
+        ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+        clsid = _parse_guid(_CLSID_TaskbarList)
+        iid = _parse_guid(_IID_ITaskbarList)
+        ptr = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, _CLSCTX_INPROC_SERVER,
+                                    ctypes.byref(iid), ctypes.byref(ptr))
+        if hr != 0 or not ptr.value:
+            raise OSError(f"CoCreateInstance(TaskbarList) failed: 0x{hr & 0xffffffff:08x}")
+        if _vfn(ptr, _VT_HRINIT)(ptr) != 0:
+            raise OSError("ITaskbarList::HrInit failed")
+        _taskbar = ptr
+        return _taskbar
+    except Exception:
+        _taskbar_failed = True
+        return None
+
+
+def set_taskbar_visible(hwnd, visible):
+    """Show (AddTab) or hide (DeleteTab) a window's TASKBAR BUTTON without
+    touching the window itself — it stays fully visible and usable on the
+    desktop; only its taskbar button is affected. Works cross-process, no
+    injection, and is reversible. Returns True on success, False if the shell
+    taskbar COM object is unavailable or the call failed."""
+    tb = _taskbar_list()
+    if not tb:
+        return False
+    try:
+        slot = _VT_ADDTAB if visible else _VT_DELETETAB
+        hr = _vfn(tb, slot, wintypes.HWND)(tb, wintypes.HWND(int(hwnd)))
+        return hr == 0
+    except Exception:
+        return False
 
 
 def main(argv):
